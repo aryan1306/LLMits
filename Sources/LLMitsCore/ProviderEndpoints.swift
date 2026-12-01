@@ -126,7 +126,7 @@ public struct OAuthTokenClient: Sendable {
         )
     }
 
-    private static func jwtClaim(_ name: String, token: String) -> String? {
+    static func jwtClaim(_ name: String, token: String) -> String? {
         let parts = token.split(separator: ".")
         guard parts.count > 1 else { return nil }
         var encoded = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
@@ -208,19 +208,27 @@ private struct DeviceTokenPayload: Decodable {
 
 public struct EndpointUsageProvider: UsageProviding {
     public let id: ProviderID
+    public let accountID: String
     private let credentials: any CredentialStoring
     private let transport: any HTTPTransporting
     private let now: @Sendable () -> Date
 
-    public init(id: ProviderID, credentials: any CredentialStoring, transport: any HTTPTransporting = URLSessionTransport(), now: @escaping @Sendable () -> Date = { Date() }) {
+    public init(
+        id: ProviderID,
+        accountID: String? = nil,
+        credentials: any CredentialStoring,
+        transport: any HTTPTransporting = URLSessionTransport(),
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.id = id
+        self.accountID = accountID ?? id.rawValue
         self.credentials = credentials
         self.transport = transport
         self.now = now
     }
 
     public func fetchUsage() async throws -> UsageSnapshot {
-        guard let credential = try await credentials.credential(for: id) else { throw ProviderError.notConnected }
+        guard let credential = try await credentials.credential(for: accountID) else { throw ProviderError.notConnected }
         guard id != .antigravity else { throw ProviderError.invalidResponse }
         var request = URLRequest(url: id == .claude ? ProviderEndpoints.Claude.usage : ProviderEndpoints.Codex.usage)
         request.setValue("Bearer \(credential.accessToken)", forHTTPHeaderField: "Authorization")
@@ -238,7 +246,17 @@ public struct EndpointUsageProvider: UsageProviding {
             if response.statusCode == 429 { throw ProviderError.rateLimited(retryAfter: response.retryAfter) }
             throw ProviderError.invalidResponse
         }
-        let snapshot = try UsageResponseParser.parse(response.data, provider: id, fetchedAt: now())
+        let parsed = try UsageResponseParser.parse(response.data, provider: id, fetchedAt: now())
+        // Codex's ID token names the signed-in user; Claude's identity comes from its profile below.
+        let codexEmail = credential.idToken.flatMap { OAuthTokenClient.jwtClaim("email", token: $0) }
+        let snapshot = UsageSnapshot(
+            provider: id,
+            accountID: accountID,
+            accountLabel: id == .codex ? codexEmail : nil,
+            plan: parsed.plan,
+            windows: parsed.windows,
+            fetchedAt: parsed.fetchedAt
+        )
         guard id == .claude else { return snapshot }
 
         var profileRequest = URLRequest(url: ProviderEndpoints.Claude.profile)
@@ -246,12 +264,14 @@ public struct EndpointUsageProvider: UsageProviding {
         profileRequest.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
         guard let profileResponse = try? await transport.send(profileRequest),
               (200..<300).contains(profileResponse.statusCode),
-              let plan = try? UsageResponseParser.parseClaudePlan(profileResponse.data) else {
+              let profile = try? UsageResponseParser.parseClaudeProfile(profileResponse.data) else {
             return snapshot
         }
         return UsageSnapshot(
             provider: snapshot.provider,
-            plan: plan,
+            accountID: accountID,
+            accountLabel: profile.email,
+            plan: profile.plan,
             windows: snapshot.windows,
             fetchedAt: snapshot.fetchedAt
         )
@@ -261,6 +281,7 @@ public struct EndpointUsageProvider: UsageProviding {
 /// Refreshes an expiring app-owned token before delegating to the quota endpoint.
 public struct RefreshingUsageProvider: UsageProviding {
     public let id: ProviderID
+    public let accountID: String
     private let credentials: any CredentialStoring
     private let tokenClient: OAuthTokenClient
     private let usageProvider: EndpointUsageProvider
@@ -268,20 +289,22 @@ public struct RefreshingUsageProvider: UsageProviding {
 
     public init(
         id: ProviderID,
+        accountID: String? = nil,
         credentials: any CredentialStoring,
         transport: any HTTPTransporting = URLSessionTransport(),
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.id = id
+        self.accountID = accountID ?? id.rawValue
         self.credentials = credentials
         self.tokenClient = OAuthTokenClient(transport: transport)
-        self.usageProvider = EndpointUsageProvider(id: id, credentials: credentials, transport: transport, now: now)
+        self.usageProvider = EndpointUsageProvider(id: id, accountID: accountID, credentials: credentials, transport: transport, now: now)
         self.now = now
     }
 
     public func fetchUsage() async throws -> UsageSnapshot {
         guard id != .antigravity else { throw ProviderError.invalidResponse }
-        guard let existing = try await credentials.credential(for: id) else { throw ProviderError.notConnected }
+        guard let existing = try await credentials.credential(for: accountID) else { throw ProviderError.notConnected }
         if let expiry = existing.expiresAt, expiry <= now().addingTimeInterval(60) {
             guard let refreshToken = existing.refreshToken else { throw ProviderError.revokedSession }
             let refreshed = try await tokenClient.refresh(
@@ -303,7 +326,7 @@ public struct RefreshingUsageProvider: UsageProviding {
                 clientID: existing.clientID,
                 clientSecret: existing.clientSecret
             )
-            try await credentials.save(merged, for: id)
+            try await credentials.save(merged, for: accountID)
         }
         return try await usageProvider.fetchUsage()
     }
@@ -338,8 +361,16 @@ public enum UsageResponseParser {
         return UsageSnapshot(provider: .claude, plan: plan, windows: windows, fetchedAt: fetchedAt)
     }
 
-    public static func parseClaudePlan(_ data: Data) throws -> String {
+    public static func parseClaudeProfile(_ data: Data) throws -> (plan: String, email: String?) {
         let profile = try JSONDecoder().decode(ClaudeProfilePayload.self, from: data)
+        return (claudePlan(profile), profile.account?.email)
+    }
+
+    public static func parseClaudePlan(_ data: Data) throws -> String {
+        try parseClaudeProfile(data).plan
+    }
+
+    private static func claudePlan(_ profile: ClaudeProfilePayload) -> String {
         let organizationType = profile.organization?.organizationType
         switch organizationType {
         case "claude_max":
@@ -452,12 +483,23 @@ private struct ClaudeProfilePayload: Decodable {
 }
 
 private struct ClaudeProfileAccount: Decodable {
+    let email: String?
     let hasClaudeMax: Bool?
     let hasClaudePro: Bool?
 
     enum CodingKeys: String, CodingKey {
+        case email
+        case emailAddress = "email_address"
         case hasClaudeMax = "has_claude_max"
         case hasClaudePro = "has_claude_pro"
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        email = try values.decodeIfPresent(String.self, forKey: .email)
+            ?? values.decodeIfPresent(String.self, forKey: .emailAddress)
+        hasClaudeMax = try values.decodeIfPresent(Bool.self, forKey: .hasClaudeMax)
+        hasClaudePro = try values.decodeIfPresent(Bool.self, forKey: .hasClaudePro)
     }
 }
 

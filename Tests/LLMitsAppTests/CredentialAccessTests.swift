@@ -15,7 +15,7 @@ final class CredentialAccessTests: XCTestCase {
         await model.start()
 
         let reads = await store.reads
-        XCTAssertEqual(reads, [.claude])
+        XCTAssertEqual(reads, ["claude"])
     }
 
     func testFreshInstallNeverTouchesKeychain() async {
@@ -49,13 +49,13 @@ final class CredentialAccessTests: XCTestCase {
         await model.refresh()
         await model.refresh()
         var reads = await store.reads
-        XCTAssertEqual(reads, [.claude])
+        XCTAssertEqual(reads, ["claude"])
         XCTAssertNotNil(model.errorMessage)
         XCTAssertEqual(model.connectedProviders, [.claude])
 
         await model.manualRefresh()
         reads = await store.reads
-        XCTAssertEqual(reads, [.claude, .claude])
+        XCTAssertEqual(reads, ["claude", "claude"])
     }
 
     func testAntigravityConnectsThroughCLIWithoutCredentialStore() async throws {
@@ -128,19 +128,19 @@ private final class TemporaryDefaults: @unchecked Sendable {
 }
 
 private actor RecordingCredentialStore: CredentialStoring {
-    private(set) var reads: [ProviderID] = []
+    private(set) var reads: [String] = []
     private let error: Error?
 
     init(error: Error? = nil) { self.error = error }
 
-    func credential(for provider: ProviderID) throws -> OAuthCredential? {
-        reads.append(provider)
+    func credential(for accountID: String) throws -> OAuthCredential? {
+        reads.append(accountID)
         if let error { throw error }
         return nil
     }
 
-    func save(_ credential: OAuthCredential, for provider: ProviderID) {}
-    func deleteCredential(for provider: ProviderID) {}
+    func save(_ credential: OAuthCredential, for accountID: String) {}
+    func deleteCredential(for accountID: String) {}
 }
 
 private struct StubUsageProvider: UsageProviding {

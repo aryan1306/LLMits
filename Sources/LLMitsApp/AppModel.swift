@@ -5,8 +5,8 @@ import LLMitsCore
 
 enum AuthorizationPhase: Equatable {
     case starting
-    case claudeCallback
-    case codexCode(String)
+    case claudeCallback(URL)
+    case codexCode(String, URL)
     case antigravityCLI
     case exchanging
     case failed(String)
@@ -14,7 +14,20 @@ enum AuthorizationPhase: Equatable {
 
 struct AuthorizationPresentation: Equatable {
     let provider: ProviderID
+    /// The account being signed in; a new ID when adding another account.
+    let accountID: String
     var phase: AuthorizationPhase
+}
+
+enum AccountError: LocalizedError, Equatable {
+    case alreadyConnected(String)
+
+    var errorDescription: String? {
+        switch self {
+        case let .alreadyConnected(label):
+            "\(label) is already connected. Sign in to a different account in your browser, then try again."
+        }
+    }
 }
 
 @MainActor
@@ -40,11 +53,12 @@ final class AppModel: ObservableObject {
     private let defaults: UserDefaults
     private let snapshotStore: any SnapshotPersisting
     private let credentialStore: any CredentialStoring
-    private let providers: [ProviderID: any UsageProviding]
+    private let antigravityProvider: any UsageProviding
+    private let transport: any HTTPTransporting
     private var lastManualRefresh: Date?
-    /// Failures that need the user (agy sign-in, a denied Keychain prompt). Polling skips these providers
-    /// so it doesn't re-run agy or re-prompt; a manual refresh or reconnect retries them.
-    private var blockedRefreshErrors: [ProviderID: String] = [:]
+    /// Failures that need the user (agy sign-in, a denied Keychain prompt), keyed by account. Polling skips
+    /// these accounts so it doesn't re-run agy or re-prompt; a manual refresh or reconnect retries them.
+    private var blockedRefreshErrors: [String: String] = [:]
     private var pollingTask: Task<Void, Never>?
     private var authorizationTask: Task<Void, Never>?
     private var claudeTransaction: PKCETransaction?
@@ -53,7 +67,8 @@ final class AppModel: ObservableObject {
         defaults: UserDefaults = .standard,
         snapshotStore: (any SnapshotPersisting)? = nil,
         credentialStore: (any CredentialStoring)? = nil,
-        antigravityProvider: (any UsageProviding)? = nil
+        antigravityProvider: (any UsageProviding)? = nil,
+        transport: (any HTTPTransporting)? = nil
     ) {
         self.defaults = defaults
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -61,18 +76,28 @@ final class AppModel: ObservableObject {
         self.snapshotStore = snapshotStore ?? FileSnapshotStore(fileURL: support.appendingPathComponent("latest-usage.json"))
         let credentials = credentialStore ?? KeychainCredentialStore()
         self.credentialStore = credentials
-        providers = [
-            .claude: RefreshingUsageProvider(id: .claude, credentials: credentials),
-            .codex: RefreshingUsageProvider(id: .codex, credentials: credentials),
-            .antigravity: antigravityProvider ?? AntigravityCLIUsageProvider(),
-        ]
+        self.antigravityProvider = antigravityProvider ?? AntigravityCLIUsageProvider()
+        self.transport = transport ?? URLSessionTransport()
         preferences = Self.decode(AppPreferences.self, key: "preferences", defaults: defaults) ?? AppPreferences()
         let savedConnections = Self.decode([ProviderConnection].self, key: "connections", defaults: defaults) ?? []
-        connections = ProviderID.allCases.map { provider in
-            var connection = savedConnections.first(where: { $0.provider == provider }) ?? ProviderConnection(provider: provider)
+        connections = Self.normalized(savedConnections)
+    }
+
+    /// One row per account: every connected account, or a single disconnected placeholder for a provider
+    /// with none, so Settings always offers Connect.
+    private static func normalized(_ saved: [ProviderConnection]) -> [ProviderConnection] {
+        var seen: Set<String> = []
+        let unique = saved.filter { seen.insert($0.accountID).inserted }
+        return ProviderID.allCases.flatMap { provider -> [ProviderConnection] in
+            let accounts = unique.filter { $0.provider == provider }
+            let connected = accounts.filter(\.isConnected)
+            var result = connected.isEmpty ? [accounts.first ?? ProviderConnection(provider: provider)] : connected
             // Antigravity is read only through the agy CLI; earlier Google sign-ins carry over to it.
-            if provider == .antigravity { connection.source = .cli }
-            return connection
+            if provider == .antigravity {
+                result = [result[0]]
+                result[0].source = .cli
+            }
+            return result
         }
     }
 
@@ -83,7 +108,8 @@ final class AppModel: ObservableObject {
 
     var statusItems: [(provider: ProviderID, percentage: Int)] {
         preferences.providerOrder.filter(preferences.menuBarProviders.contains).compactMap { provider in
-            guard let snapshot = connectedSnapshots.first(where: { $0.provider == provider }),
+            guard let accountID = menuBarAccount(for: provider),
+                  let snapshot = snapshots.first(where: { $0.accountID == accountID }),
                   let window = snapshot.statusWindow(antigravityPool: preferences.antigravityPool) else { return nil }
             return (snapshot.provider, window.percentage(for: preferences.displayMode))
         }
@@ -97,8 +123,42 @@ final class AppModel: ObservableObject {
         return items.isEmpty ? "no connected providers" : items.joined(separator: ", ")
     }
 
+    /// Snapshots of connected accounts, grouped by the user's provider order.
     var connectedSnapshots: [UsageSnapshot] {
-        connectedProviders.compactMap { provider in snapshots.first { $0.provider == provider } }
+        connectedAccounts.compactMap { account in snapshots.first { $0.accountID == account.accountID } }
+    }
+
+    /// Connected accounts in the user's provider order, then in the order they were added.
+    var connectedAccounts: [ProviderConnection] {
+        accounts(in: preferences.providerOrder).filter(\.isConnected)
+    }
+
+    func accounts(for provider: ProviderID) -> [ProviderConnection] {
+        connections.filter { $0.provider == provider }
+    }
+
+    private func accounts(in order: [ProviderID]) -> [ProviderConnection] {
+        order.flatMap(accounts(for:))
+    }
+
+    /// Antigravity is read through the agy CLI, which has a single sign-in, so it stays one account.
+    func canAddAccount(_ provider: ProviderID) -> Bool {
+        provider != .antigravity && accounts(for: provider).contains(where: \.isConnected)
+    }
+
+    /// The account's email when known, otherwise its position, e.g. "Account 2". Accounts sharing an email,
+    /// such as one ChatGPT login in Plus and Team workspaces, add their plan.
+    func accountLabel(_ accountID: String) -> String? {
+        if let snapshot = snapshots.first(where: { $0.accountID == accountID }), let label = snapshot.accountLabel {
+            let shared = snapshots.contains {
+                $0.accountID != accountID && $0.provider == snapshot.provider && $0.accountLabel == label
+            }
+            return shared ? "\(label) · \(snapshot.plan)" : label
+        }
+        guard let account = connections.first(where: { $0.accountID == accountID }) else { return nil }
+        let siblings = accounts(for: account.provider)
+        guard siblings.count > 1, let index = siblings.firstIndex(of: account) else { return nil }
+        return "Account \(index + 1)"
     }
 
     /// Launch trusts the saved connection list instead of probing the Keychain, so a new user sees no
@@ -132,28 +192,29 @@ final class AppModel: ObservableObject {
         var updated = snapshots
         var failures: [String] = []
         for connection in connections where connection.isConnected {
-            if let blocked = blockedRefreshErrors[connection.provider] {
-                failures.append("\(connection.provider.displayName): \(blocked)")
+            let name = failureName(connection)
+            if let blocked = blockedRefreshErrors[connection.accountID] {
+                failures.append("\(name): \(blocked)")
                 continue
             }
-            guard let provider = providers[connection.provider] else { continue }
             do {
-                let snapshot = try await provider.fetchUsage()
-                updated.removeAll { $0.provider == snapshot.provider }
+                let snapshot = try await usageProvider(for: connection).fetchUsage()
+                updated.removeAll { $0.accountID == snapshot.accountID }
                 updated.append(snapshot)
             } catch ProviderError.notConnected {
                 // The saved connection outlived its credential, e.g. the Keychain item was removed.
-                updateConnection(connection.provider, connected: false)
-                updated.removeAll { $0.provider == connection.provider }
+                markDisconnected(connection.accountID)
+                updated.removeAll { $0.accountID == connection.accountID }
             } catch {
                 if error is AntigravityCLIError || error is CredentialStoreError {
-                    blockedRefreshErrors[connection.provider] = error.localizedDescription
+                    blockedRefreshErrors[connection.accountID] = error.localizedDescription
                 }
-                failures.append("\(connection.provider.displayName): \(error.localizedDescription)")
+                failures.append("\(name): \(error.localizedDescription)")
             }
         }
         do {
-            snapshots = updated.sorted { $0.provider.rawValue < $1.provider.rawValue }
+            snapshots = updated.filter { snapshot in connections.contains { $0.accountID == snapshot.accountID } }
+                .sorted { $0.accountID < $1.accountID }
             try await snapshotStore.save(snapshots)
             onStatusChange?()
         } catch {
@@ -162,35 +223,68 @@ final class AppModel: ObservableObject {
         errorMessage = failures.isEmpty ? nil : failures.joined(separator: "\n")
     }
 
-    private func updateConnection(_ provider: ProviderID, connected: Bool, source: CredentialSource = .llmits) {
-        guard let index = connections.firstIndex(where: { $0.provider == provider }) else { return }
-        connections[index].isConnected = connected
-        if connected { connections[index].source = source }
+    private func failureName(_ connection: ProviderConnection) -> String {
+        let name = connection.provider.displayName
+        guard accounts(for: connection.provider).count > 1, let label = accountLabel(connection.accountID) else { return name }
+        return "\(name) (\(label))"
     }
 
-    func connect(_ provider: ProviderID) {
+    private func usageProvider(for connection: ProviderConnection) -> any UsageProviding {
+        connection.provider == .antigravity
+            ? antigravityProvider
+            : RefreshingUsageProvider(id: connection.provider, accountID: connection.accountID, credentials: credentialStore, transport: transport)
+    }
+
+    private func markConnected(_ accountID: String, source: CredentialSource = .llmits) {
+        guard let index = connections.firstIndex(where: { $0.accountID == accountID }) else { return }
+        connections[index].isConnected = true
+        connections[index].source = source
+    }
+
+    /// Drops the account's row, keeping a disconnected placeholder only when it was the provider's last account.
+    private func markDisconnected(_ accountID: String) {
+        guard let account = connections.first(where: { $0.accountID == accountID }) else { return }
+        if accounts(for: account.provider).count > 1 {
+            connections.removeAll { $0.accountID == accountID }
+        } else if let index = connections.firstIndex(of: account) {
+            connections[index].isConnected = false
+        }
+        if preferences.menuBarAccounts[account.provider.rawValue] == accountID {
+            preferences.menuBarAccounts[account.provider.rawValue] = nil
+        }
+    }
+
+    /// Signs in the given account, or the provider's first account when none is given.
+    func connect(_ provider: ProviderID, accountID: String? = nil) {
+        let accountID = accountID ?? accounts(for: provider).first?.accountID ?? provider.rawValue
         authorizationTask?.cancel()
-        authorization = AuthorizationPresentation(provider: provider, phase: .starting)
+        authorization = AuthorizationPresentation(provider: provider, accountID: accountID, phase: .starting)
         authorizationTask = Task { [weak self] in
             guard let self else { return }
             do {
                 switch provider {
-                case .claude: try self.beginClaudeAuthorization()
-                case .codex: try await self.runCodexAuthorization()
+                case .claude: try self.beginClaudeAuthorization(accountID: accountID)
+                case .codex: try await self.runCodexAuthorization(accountID: accountID)
                 case .antigravity: try await self.connectAntigravityCLI()
                 }
             } catch is CancellationError {
                 self.authorization = nil
             } catch {
-                self.authorization = AuthorizationPresentation(provider: provider, phase: .failed(error.localizedDescription))
+                self.authorization = AuthorizationPresentation(provider: provider, accountID: accountID, phase: .failed(error.localizedDescription))
             }
         }
     }
 
+    /// Starts signing in an additional account for a provider that supports several.
+    func addAccount(_ provider: ProviderID) {
+        guard canAddAccount(provider) else { return }
+        connect(provider, accountID: "\(provider.rawValue)-\(UUID().uuidString.lowercased())")
+    }
+
     func submitClaudeCallback(_ value: String) {
-        guard let transaction = claudeTransaction else { return }
+        guard let transaction = claudeTransaction, let accountID = authorization?.accountID else { return }
         authorizationTask?.cancel()
-        authorization = AuthorizationPresentation(provider: .claude, phase: .exchanging)
+        authorization = AuthorizationPresentation(provider: .claude, accountID: accountID, phase: .exchanging)
         authorizationTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -205,9 +299,9 @@ final class AppModel: ObservableObject {
                     encoding: .json,
                     additionalFields: ["state": callback.state]
                 )
-                try await self.finishConnection(credential, provider: .claude)
+                try await self.finishConnection(credential, provider: .claude, accountID: accountID)
             } catch {
-                self.authorization = AuthorizationPresentation(provider: .claude, phase: .failed(error.localizedDescription))
+                self.authorization = AuthorizationPresentation(provider: .claude, accountID: accountID, phase: .failed(error.localizedDescription))
             }
         }
     }
@@ -219,14 +313,16 @@ final class AppModel: ObservableObject {
         authorization = nil
     }
 
-    func disconnect(_ provider: ProviderID) {
+    func disconnect(_ provider: ProviderID, accountID: String? = nil) {
+        let accountID = accountID ?? accounts(for: provider).first?.accountID ?? provider.rawValue
         Task { [weak self] in
             guard let self else { return }
             do {
-                if provider != .antigravity { try await credentialStore.deleteCredential(for: provider) }
-                updateConnection(provider, connected: false)
-                blockedRefreshErrors[provider] = nil
-                snapshots.removeAll { $0.provider == provider }
+                if provider != .antigravity { try await credentialStore.deleteCredential(for: accountID) }
+                markDisconnected(accountID)
+                blockedRefreshErrors[accountID] = nil
+                snapshots.removeAll { $0.accountID == accountID }
+                try? await snapshotStore.save(snapshots)
                 ensureMenuBarSelection()
                 onStatusChange?()
             } catch {
@@ -240,6 +336,13 @@ final class AppModel: ObservableObject {
         preferences.providerOrder.filter { provider in connections.contains { $0.provider == provider && $0.isConnected } }
     }
 
+    /// The account whose quota the menu bar shows for a provider: the pinned one, else the first connected.
+    func menuBarAccount(for provider: ProviderID) -> String? {
+        let connected = accounts(for: provider).filter(\.isConnected)
+        let pinned = preferences.menuBarAccounts[provider.rawValue]
+        return connected.first(where: { $0.accountID == pinned })?.accountID ?? connected.first?.accountID
+    }
+
     func isShownInMenuBar(_ provider: ProviderID) -> Bool {
         connectedProviders.contains(provider) && preferences.menuBarProviders.contains(provider)
     }
@@ -247,6 +350,33 @@ final class AppModel: ObservableObject {
     func canToggleMenuBar(_ provider: ProviderID) -> Bool {
         let shownCount = connectedProviders.filter(preferences.menuBarProviders.contains).count
         return isShownInMenuBar(provider) ? shownCount > 1 : connectedProviders.contains(provider) && shownCount < 3
+    }
+
+    /// Whether this account is the one representing its provider in the menu bar.
+    func isShownInMenuBar(account accountID: String) -> Bool {
+        guard let account = connections.first(where: { $0.accountID == accountID }) else { return false }
+        return isShownInMenuBar(account.provider) && menuBarAccount(for: account.provider) == accountID
+    }
+
+    func canToggleMenuBar(account accountID: String) -> Bool {
+        guard let account = connections.first(where: { $0.accountID == accountID && $0.isConnected }) else { return false }
+        // Switching which account represents an already-shown provider never changes the slot count.
+        if isShownInMenuBar(account.provider), !isShownInMenuBar(account: accountID) { return true }
+        return canToggleMenuBar(account.provider)
+    }
+
+    /// Pinning an account shows its provider in the menu bar with this account; unpinning hides the provider.
+    func setMenuBarAccount(_ accountID: String, enabled: Bool) {
+        guard let account = connections.first(where: { $0.accountID == accountID && $0.isConnected }) else { return }
+        if enabled {
+            if !isShownInMenuBar(account.provider) {
+                setMenuBarProvider(account.provider, enabled: true)
+                guard isShownInMenuBar(account.provider) else { return }
+            }
+            preferences.menuBarAccounts[account.provider.rawValue] = accountID
+        } else if isShownInMenuBar(account: accountID) {
+            setMenuBarProvider(account.provider, enabled: false)
+        }
     }
 
     func setMenuBarProvider(_ provider: ProviderID, enabled: Bool) {
@@ -288,7 +418,7 @@ final class AppModel: ObservableObject {
         pollingTask = nil
     }
 
-    private func beginClaudeAuthorization() throws {
+    private func beginClaudeAuthorization(accountID: String) throws {
         let transaction = try PKCETransaction.generate()
         let configuration = OAuthAuthorizationConfiguration(
             authorizationEndpoint: ProviderEndpoints.Claude.authorization,
@@ -300,13 +430,13 @@ final class AppModel: ObservableObject {
         let url = try configuration.authorizationURL(for: transaction)
         guard NSWorkspace.shared.open(url) else { throw AuthorizationError.invalidAuthorizationURL }
         claudeTransaction = transaction
-        authorization = AuthorizationPresentation(provider: .claude, phase: .claudeCallback)
+        authorization = AuthorizationPresentation(provider: .claude, accountID: accountID, phase: .claudeCallback(url))
     }
 
-    private func runCodexAuthorization() async throws {
+    private func runCodexAuthorization(accountID: String) async throws {
         let client = CodexDeviceAuthorizationClient()
         let device = try await client.requestCode()
-        authorization = AuthorizationPresentation(provider: .codex, phase: .codexCode(device.userCode))
+        authorization = AuthorizationPresentation(provider: .codex, accountID: accountID, phase: .codexCode(device.userCode, device.verificationURL))
         _ = NSWorkspace.shared.open(device.verificationURL)
 
         while Date() < device.expiresAt {
@@ -314,7 +444,7 @@ final class AppModel: ObservableObject {
             switch try await client.poll(device) {
             case .pending: continue
             case let .authorized(grant):
-                authorization = AuthorizationPresentation(provider: .codex, phase: .exchanging)
+                authorization = AuthorizationPresentation(provider: .codex, accountID: accountID, phase: .exchanging)
                 let credential = try await OAuthTokenClient().exchangeCode(
                     endpoint: ProviderEndpoints.Codex.token,
                     clientID: ProviderEndpoints.Codex.clientID,
@@ -322,7 +452,7 @@ final class AppModel: ObservableObject {
                     verifier: grant.codeVerifier,
                     redirectURI: ProviderEndpoints.Codex.redirectURI
                 )
-                try await finishConnection(credential, provider: .codex)
+                try await finishConnection(credential, provider: .codex, accountID: accountID)
                 return
             }
         }
@@ -331,29 +461,71 @@ final class AppModel: ObservableObject {
 
     /// Verifies the agy login by running its quota report; LLMits never reads agy's credentials itself.
     private func connectAntigravityCLI() async throws {
-        authorization = AuthorizationPresentation(provider: .antigravity, phase: .antigravityCLI)
-        guard let provider = providers[.antigravity] else { return }
-        let snapshot = try await provider.fetchUsage()
+        let accountID = ProviderID.antigravity.rawValue
+        authorization = AuthorizationPresentation(provider: .antigravity, accountID: accountID, phase: .antigravityCLI)
+        let snapshot = try await antigravityProvider.fetchUsage()
         try Task.checkCancellation()
-        blockedRefreshErrors[.antigravity] = nil
-        snapshots.removeAll { $0.provider == .antigravity }
-        snapshots.append(snapshot)
-        snapshots.sort { $0.provider.rawValue < $1.provider.rawValue }
+        blockedRefreshErrors[accountID] = nil
+        store(snapshot)
         try? await snapshotStore.save(snapshots)
-        updateConnection(.antigravity, connected: true, source: .cli)
+        markConnected(accountID, source: .cli)
         ensureMenuBarSelection()
         authorization = nil
         onStatusChange?()
     }
 
-    private func finishConnection(_ credential: OAuthCredential, provider: ProviderID) async throws {
-        try await credentialStore.save(credential, for: provider)
-        blockedRefreshErrors[provider] = nil
-        updateConnection(provider, connected: true)
+    private func finishConnection(_ credential: OAuthCredential, provider: ProviderID, accountID: String) async throws {
+        try await credentialStore.save(credential, for: accountID)
+        blockedRefreshErrors[accountID] = nil
+        if !connections.contains(where: { $0.accountID == accountID }) {
+            try await addConnection(provider: provider, accountID: accountID)
+        }
+        markConnected(accountID)
         ensureMenuBarSelection()
         authorization = nil
         claudeTransaction = nil
         await refresh()
+    }
+
+    /// Fetches a new account's quota before listing it, so signing in to an already-connected account
+    /// (the browser reused its session) is caught instead of creating a duplicate row.
+    private func addConnection(provider: ProviderID, accountID: String) async throws {
+        let connection = ProviderConnection(provider: provider, accountID: accountID)
+        let snapshot: UsageSnapshot
+        do {
+            snapshot = try await usageProvider(for: connection).fetchUsage()
+        } catch {
+            try? await credentialStore.deleteCredential(for: accountID)
+            throw error
+        }
+        if let identity = try await identity(of: snapshot) {
+            for existing in accounts(for: provider) where existing.isConnected {
+                guard let existingSnapshot = snapshots.first(where: { $0.accountID == existing.accountID }),
+                      try await self.identity(of: existingSnapshot) == identity else { continue }
+                try? await credentialStore.deleteCredential(for: accountID)
+                throw AccountError.alreadyConnected(snapshot.accountLabel ?? "This account")
+            }
+        }
+        // Replace the provider's disconnected placeholder so it keeps a single row.
+        connections.removeAll { $0.provider == provider && !$0.isConnected }
+        connections.append(connection)
+        store(snapshot)
+    }
+
+    /// What makes two sign-ins the same subscription. One ChatGPT login can belong to several workspaces
+    /// (e.g. Plus and Team), so Codex compares the workspace account ID; Claude compares the email.
+    private func identity(of snapshot: UsageSnapshot) async throws -> String? {
+        if snapshot.provider == .codex,
+           let workspace = try await credentialStore.credential(for: snapshot.accountID)?.accountID {
+            return workspace
+        }
+        return snapshot.accountLabel?.lowercased()
+    }
+
+    private func store(_ snapshot: UsageSnapshot) {
+        snapshots.removeAll { $0.accountID == snapshot.accountID }
+        snapshots.append(snapshot)
+        snapshots.sort { $0.accountID < $1.accountID }
     }
 
     private func schedulePolling() {

@@ -35,6 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/aryan1306/LLMits/main/install.sh | 
 - Live quota usage for Claude, ChatGPT, and Antigravity, including Antigravity's Gemini and Claude & GPT pools when reported
 - Claude subscription plan detection, including Pro and Max tiers
 - Choose one to three connected providers for the menu bar; Claude and Codex are selected by default
+- Connect several Claude or ChatGPT accounts and pin which one each provider shows in the menu bar
 - Pin providers from the popover and drag to reorder them in Settings; the popover shows every connected provider
 - Used or remaining percentage display modes
 - Claude PKCE and ChatGPT device-code sign-in, plus read-only use of an existing `agy` CLI login
@@ -53,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/aryan1306/LLMits/main/install.sh | 
 | **ChatGPT (Codex)** | ChatGPT plans that include Codex, labeled with the plan reported by the Codex usage endpoint (for example, Plus or Pro) | One-time device code in the browser | Five-hour and weekly windows, plus any additional limits the endpoint reports |
 | **Antigravity** | Google accounts with Antigravity access, labeled with the tier reported by `agy` | An existing `agy` CLI login | Gemini and Claude & GPT pools, each with five-hour and, when reported, weekly windows |
 
-Each connection tracks one account per service. Provider usage endpoints are unofficial, so available windows and plan labels can change without notice.
+Claude and ChatGPT support several accounts each; Antigravity tracks the single account signed in to `agy`. Provider usage endpoints are unofficial, so available windows and plan labels can change without notice.
 
 ## Run locally
 
@@ -75,11 +76,12 @@ LLMits runs as a menu-bar accessory without a Dock icon. Click its menu-bar item
 
 - **Claude:** complete authorization in the browser, then paste the authorization code or full callback URL into LLMits.
 - **ChatGPT:** enter the one-time code on the page opened by LLMits and wait for approval.
+- **More accounts:** after connecting Claude or ChatGPT, choose **Add Another … Account** in Settings. Your browser reuses its signed-in session, so switch accounts on the provider's site first or use **Copy Link** to open sign-in in another browser profile. Signing in to an account that is already connected is rejected.
 - **Antigravity:** sign in by running `agy` in Terminal first. LLMits runs `agy`'s read-only `/usage` report and never reads, copies, or changes its credentials. Set `ANTIGRAVITY_CLI_PATH` if `agy` is not in `~/.local/bin`, `/opt/homebrew/bin`, or `/usr/local/bin`.
 
 Open **Settings → Connections** to disconnect a provider from LLMits. Disconnecting an `agy` connection does not sign out of the CLI. In **Settings → Menu Bar**, drag selected providers or use the arrow buttons to change their order.
 
-After connecting, the menu bar shows the configured used or remaining percentage. Pin up to three connected providers in the popover, and drag their rows in Settings to set their order. Antigravity uses the Gemini pool by default; choose Claude & GPT in Settings if preferred. Each pool prefers its five-hour window and falls back to weekly when available. Open the popover for every connected provider's available quota windows, reset times, plan details, and refresh status.
+After connecting, the menu bar shows the configured used or remaining percentage. Pin up to three connected providers in the popover, and drag their rows in Settings to set their order. Antigravity uses the Gemini pool by default; choose Claude & GPT in Settings if preferred. Each pool prefers its five-hour window and falls back to weekly when available. With several accounts for a provider, it still uses one menu bar slot: pin an account in the popover or Settings to choose which one it shows. Open the popover for every connected account's available quota windows, reset times, plan details, and refresh status.
 
 > [!NOTE]
 > LLMits keeps Claude and ChatGPT credentials in a single Keychain item and reads it only when a connected provider refreshes, so launching with nothing connected never prompts. Running with `swift run` produces an ad-hoc-signed development executable, so macOS may ask for Keychain access again after a rebuild because the executable identity changes. Choose **Always Allow** for the current build, or use a consistently signed app bundle for stable Keychain trust.

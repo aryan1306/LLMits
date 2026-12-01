@@ -24,9 +24,25 @@ struct SettingsView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     section(
                         "Subscriptions",
-                        caption: "Drag to set the order in the popover and menu bar. Pin up to three to the menu bar."
+                        caption: "Drag to set the order in the popover and menu bar. Pin up to three to the menu bar; with several accounts, the pinned one is shown."
                     ) {
                         subscriptionList
+                        let addable = model.preferences.providerOrder.filter(model.canAddAccount)
+                        if !addable.isEmpty {
+                            HStack(spacing: 16) {
+                                ForEach(addable, id: \.self) { provider in
+                                    Button {
+                                        model.addAccount(provider)
+                                    } label: {
+                                        Label("Add Another \(provider.displayName) Account", systemImage: "plus")
+                                    }
+                                }
+                            }
+                            .buttonStyle(.link)
+                            .font(.callout)
+                            .padding(.horizontal, 4)
+                            .disabled(model.authorization != nil)
+                        }
                     }
 
                     if let authorization = model.authorization {
@@ -73,7 +89,7 @@ struct SettingsView: View {
                 }
                 .padding(20)
                 .animation(.snappy(duration: 0.2), value: model.authorization)
-                .animation(.snappy(duration: 0.2), value: model.connectedProviders)
+                .animation(.snappy(duration: 0.2), value: model.connections)
             }
 
             Divider()
@@ -96,10 +112,11 @@ struct SettingsView: View {
 
     private var subscriptionList: some View {
         let order = model.preferences.providerOrder
+        let heights = blockHeights(order)
         return VStack(spacing: 0) {
             ForEach(Array(order.enumerated()), id: \.element) { index, provider in
-                subscriptionRow(provider, index: index, count: order.count)
-                    .frame(height: Self.rowHeight)
+                providerBlock(provider)
+                    .frame(height: heights[index])
                     .background {
                         if drag?.provider == provider {
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -108,24 +125,27 @@ struct SettingsView: View {
                                 .padding(.horizontal, -4)
                         }
                     }
-                    .offset(y: offset(for: provider, at: index, count: order.count))
+                    .offset(y: offset(for: provider, at: index, heights: heights))
                     .zIndex(drag?.provider == provider ? 1 : 0)
                     .animation(
                         drag?.provider == provider ? nil : .snappy(duration: 0.2),
-                        value: targetIndex(count: order.count)
+                        value: targetIndex(heights: heights)
                     )
-                    .gesture(reorderGesture(for: provider, at: index, count: order.count))
+                    .gesture(reorderGesture(for: provider, at: index, heights: heights))
+                    .accessibilityElement(children: .contain)
+                    .accessibilityAction(named: "Move up") { model.moveProvider(provider, to: index - 1) }
+                    .accessibilityAction(named: "Move down") { model.moveProvider(provider, to: index + 1) }
             }
         }
         .coordinateSpace(name: Self.dragSpace)
         .background {
-            // Separators stay put while rows slide over them.
+            // Separators between providers stay put while blocks slide over them.
             VStack(spacing: 0) {
-                ForEach(0..<order.count, id: \.self) { index in
+                ForEach(heights.indices, id: \.self) { index in
                     Color.clear
-                        .frame(height: Self.rowHeight)
+                        .frame(height: heights[index])
                         .overlay(alignment: .bottom) {
-                            if index < order.count - 1 { Divider().padding(.leading, 56) }
+                            if index < heights.count - 1 { Divider().padding(.leading, 56) }
                         }
                 }
             }
@@ -133,21 +153,47 @@ struct SettingsView: View {
         .groupedCard(horizontalPadding: 12)
     }
 
-    private func subscriptionRow(_ provider: ProviderID, index: Int, count: Int) -> some View {
-        let connection = model.connections.first { $0.provider == provider } ?? ProviderConnection(provider: provider)
-        let isAuthorizing = model.authorization?.provider == provider
-        let isShown = model.isShownInMenuBar(provider)
+    /// A provider's accounts move together when reordering.
+    private func providerBlock(_ provider: ProviderID) -> some View {
+        let accounts = model.accounts(for: provider)
+        return VStack(spacing: 0) {
+            ForEach(Array(accounts.enumerated()), id: \.element.accountID) { index, account in
+                subscriptionRow(account, showsHandle: index == 0, showsAccountLabel: accounts.count > 1)
+                    .frame(height: Self.rowHeight)
+                    .overlay(alignment: .bottom) {
+                        if index < accounts.count - 1 { Divider().padding(.leading, 56) }
+                    }
+            }
+        }
+    }
+
+    private func subscriptionRow(_ connection: ProviderConnection, showsHandle: Bool, showsAccountLabel: Bool) -> some View {
+        let provider = connection.provider
+        let accountID = connection.accountID
+        let isAuthorizing = model.authorization?.accountID == accountID
+        let isShown = model.isShownInMenuBar(account: accountID)
+        let label = showsAccountLabel ? model.accountLabel(accountID) : nil
+        let name = [provider.displayName, label].compactMap { $0 }.joined(separator: " ")
 
         return HStack(spacing: 10) {
-            DragHandle()
+            DragHandle().opacity(showsHandle ? 1 : 0)
 
             ProviderIcon(provider: provider)
                 .saturation(connection.isConnected ? 1 : 0)
                 .opacity(connection.isConnected ? 1 : 0.5)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(provider.displayName)
-                    .font(.body.weight(.medium))
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(provider.displayName)
+                        .font(.body.weight(.medium))
+                    if let label {
+                        Text(label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
                 HStack(spacing: 5) {
                     Circle()
                         .fill(connection.isConnected ? Color.green : Color.secondary.opacity(0.5))
@@ -163,7 +209,7 @@ struct SettingsView: View {
 
             if connection.isConnected {
                 Button {
-                    model.setMenuBarProvider(provider, enabled: !isShown)
+                    model.setMenuBarAccount(accountID, enabled: !isShown)
                 } label: {
                     Image(systemName: isShown ? "pin.fill" : "pin")
                         .foregroundStyle(isShown ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
@@ -171,17 +217,17 @@ struct SettingsView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
-                .disabled(!model.canToggleMenuBar(provider))
-                .help(isShown ? "Remove from menu bar" : "Show in menu bar")
-                .accessibilityLabel(isShown ? "Remove \(provider.displayName) from menu bar" : "Show \(provider.displayName) in menu bar")
+                .disabled(!model.canToggleMenuBar(account: accountID))
+                .help(pinHelp(connection, isShown: isShown))
+                .accessibilityLabel(isShown ? "Remove \(name) from menu bar" : "Show \(name) in menu bar")
             }
 
             Group {
                 if connection.isConnected {
-                    Button("Disconnect") { model.disconnect(provider) }
-                        .help("Stop tracking \(provider.displayName) in LLMits")
+                    Button("Disconnect") { model.disconnect(provider, accountID: accountID) }
+                        .help("Stop tracking \(name) in LLMits")
                 } else {
-                    Button("Connect") { model.connect(provider) }
+                    Button("Connect") { model.connect(provider, accountID: accountID) }
                         .help("Connect \(provider.displayName)")
                 }
             }
@@ -190,9 +236,11 @@ struct SettingsView: View {
             .disabled(model.authorization != nil && !isAuthorizing)
         }
         .contentShape(Rectangle())
-        .accessibilityElement(children: .contain)
-        .accessibilityAction(named: "Move up") { model.moveProvider(provider, to: index - 1) }
-        .accessibilityAction(named: "Move down") { model.moveProvider(provider, to: index + 1) }
+    }
+
+    private func pinHelp(_ connection: ProviderConnection, isShown: Bool) -> String {
+        if isShown { return "Remove from menu bar" }
+        return model.isShownInMenuBar(connection.provider) ? "Show this account in the menu bar instead" : "Show in menu bar"
     }
 
     private func statusDescription(_ connection: ProviderConnection, isAuthorizing: Bool) -> String {
@@ -250,37 +298,56 @@ struct SettingsView: View {
 
     // MARK: - Drag to reorder
 
-    private func targetIndex(count: Int) -> Int? {
-        guard let drag else { return nil }
-        let moved = drag.startIndex + Int((drag.translation / Self.rowHeight).rounded())
-        return min(max(moved, 0), count - 1)
+    private func blockHeights(_ order: [ProviderID]) -> [CGFloat] {
+        order.map { CGFloat(max(1, model.accounts(for: $0).count)) * Self.rowHeight }
     }
 
-    private func offset(for provider: ProviderID, at index: Int, count: Int) -> CGFloat {
-        guard let drag, let target = targetIndex(count: count) else { return 0 }
+    private func tops(_ heights: [CGFloat]) -> [CGFloat] {
+        heights.indices.map { heights[..<$0].reduce(0, +) }
+    }
+
+    /// A block moves past a neighbour once the dragged block's leading edge crosses the neighbour's midpoint.
+    private func targetIndex(heights: [CGFloat]) -> Int? {
+        guard let drag else { return nil }
+        let tops = tops(heights)
+        let start = drag.startIndex
+        let top = tops[start] + drag.translation
+        let bottom = top + heights[start]
+        var target = start
+        for index in heights.indices {
+            let midpoint = tops[index] + heights[index] / 2
+            if index > start, bottom > midpoint { target = max(target, index) }
+            if index < start, top < midpoint { target = min(target, index) }
+        }
+        return target
+    }
+
+    private func offset(for provider: ProviderID, at index: Int, heights: [CGFloat]) -> CGFloat {
+        guard let drag, let target = targetIndex(heights: heights) else { return 0 }
         if drag.provider == provider { return drag.translation }
-        if drag.startIndex < index, index <= target { return -Self.rowHeight }
-        if target <= index, index < drag.startIndex { return Self.rowHeight }
+        if drag.startIndex < index, index <= target { return -heights[drag.startIndex] }
+        if target <= index, index < drag.startIndex { return heights[drag.startIndex] }
         return 0
     }
 
-    private func reorderGesture(for provider: ProviderID, at index: Int, count: Int) -> some Gesture {
+    private func reorderGesture(for provider: ProviderID, at index: Int, heights: [CGFloat]) -> some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .named(Self.dragSpace))
             .onChanged { value in
-                let previousTarget = targetIndex(count: count)
+                let previousTarget = targetIndex(heights: heights)
                 let start = drag?.startIndex ?? index
-                // Keep the lifted row inside the card.
+                let top = tops(heights)[start]
+                // Keep the lifted block inside the card.
                 let translation = min(
-                    max(value.translation.height, -CGFloat(start) * Self.rowHeight),
-                    CGFloat(count - 1 - start) * Self.rowHeight
+                    max(value.translation.height, -top),
+                    heights.reduce(0, +) - top - heights[start]
                 )
                 drag = DragState(provider: provider, startIndex: start, translation: translation)
-                if previousTarget != nil, previousTarget != targetIndex(count: count) {
+                if previousTarget != nil, previousTarget != targetIndex(heights: heights) {
                     NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
                 }
             }
             .onEnded { _ in
-                guard let target = targetIndex(count: count) else { return }
+                guard let target = targetIndex(heights: heights) else { return }
                 withAnimation(.snappy(duration: 0.22)) {
                     model.moveProvider(provider, to: target)
                     drag = nil
@@ -295,7 +362,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 ProviderIcon(provider: authorization.provider, size: 16)
-                Text("Connecting \(authorization.provider.displayName)")
+                Text(isAddingAccount(authorization) ? "Adding \(authorization.provider.displayName) account" : "Connecting \(authorization.provider.displayName)")
                     .font(.subheadline.weight(.semibold))
                 Spacer()
                 Button("Cancel") { model.cancelAuthorization() }
@@ -306,9 +373,10 @@ struct SettingsView: View {
             switch authorization.phase {
             case .starting:
                 progress("Starting secure sign-in…")
-            case .claudeCallback:
+            case let .claudeCallback(url):
                 Text("Finish signing in in your browser, then paste the authorization code or callback URL here.")
                     .font(.caption).foregroundStyle(.secondary)
+                if isAddingAccount(authorization) { otherAccountHint(site: "claude.ai", url: url) }
                 HStack(spacing: 8) {
                     TextField("Paste code or callback URL", text: $claudeCallback)
                         .textFieldStyle(.roundedBorder)
@@ -318,7 +386,7 @@ struct SettingsView: View {
                         .keyboardShortcut(.defaultAction)
                         .disabled(claudeCallback.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-            case let .codexCode(code):
+            case let .codexCode(code, url):
                 Text("Enter this one-time code in the browser:")
                     .font(.caption).foregroundStyle(.secondary)
                 HStack(spacing: 10) {
@@ -333,6 +401,7 @@ struct SettingsView: View {
                     Spacer()
                     progress("Waiting for approval…")
                 }
+                if isAddingAccount(authorization) { otherAccountHint(site: "chatgpt.com", url: url) }
             case .antigravityCLI:
                 progress("Checking your agy CLI login…")
             case .exchanging:
@@ -342,12 +411,30 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Try Again") { model.connect(authorization.provider) }
+                Button("Try Again") { model.connect(authorization.provider, accountID: authorization.accountID) }
                     .controlSize(.small)
             }
         }
         .padding(.vertical, 10)
         .groupedCard()
+    }
+
+    /// The browser reuses its signed-in session, so adding a second account needs a different session.
+    private func otherAccountHint(site: String, url: URL) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("Signed in to an account that's already connected? Switch accounts on \(site), or open the sign-in link in another browser profile.")
+                .font(.caption).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Copy Link") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(url.absoluteString, forType: .string)
+            }
+            .controlSize(.small)
+        }
+    }
+
+    private func isAddingAccount(_ authorization: AuthorizationPresentation) -> Bool {
+        !model.connections.contains { $0.accountID == authorization.accountID }
     }
 
     private func submitClaudeCallback() {

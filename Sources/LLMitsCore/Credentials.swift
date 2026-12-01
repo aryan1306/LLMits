@@ -35,10 +35,12 @@ public struct OAuthCredential: Codable, Equatable, Sendable {
     }
 }
 
+/// Credentials are keyed by account ID. A provider's first account uses the provider's raw value,
+/// which keeps credentials saved by earlier single-account builds working.
 public protocol CredentialStoring: Sendable {
-    func credential(for provider: ProviderID) async throws -> OAuthCredential?
-    func save(_ credential: OAuthCredential, for provider: ProviderID) async throws
-    func deleteCredential(for provider: ProviderID) async throws
+    func credential(for accountID: String) async throws -> OAuthCredential?
+    func save(_ credential: OAuthCredential, for accountID: String) async throws
+    func deleteCredential(for accountID: String) async throws
 }
 
 public enum CredentialStoreError: LocalizedError, Sendable {
@@ -70,20 +72,20 @@ public actor KeychainCredentialStore: CredentialStoring {
         self.service = service
     }
 
-    public func credential(for provider: ProviderID) throws -> OAuthCredential? {
-        try loadCredentials()[provider.rawValue]
+    public func credential(for accountID: String) throws -> OAuthCredential? {
+        try loadCredentials()[accountID]
     }
 
-    public func save(_ credential: OAuthCredential, for provider: ProviderID) throws {
+    public func save(_ credential: OAuthCredential, for accountID: String) throws {
         var credentials = try loadCredentials()
-        credentials[provider.rawValue] = credential
+        credentials[accountID] = credential
         try write(credentials)
     }
 
-    public func deleteCredential(for provider: ProviderID) throws {
+    public func deleteCredential(for accountID: String) throws {
         var credentials = try loadCredentials()
-        if credentials.removeValue(forKey: provider.rawValue) != nil { try write(credentials) }
-        try delete(account: provider.rawValue)
+        if credentials.removeValue(forKey: accountID) != nil { try write(credentials) }
+        if Self.legacyProviders.contains(where: { $0.rawValue == accountID }) { try delete(account: accountID) }
     }
 
     private func loadCredentials() throws -> [String: OAuthCredential] {
@@ -155,19 +157,19 @@ public actor KeychainCredentialStore: CredentialStoring {
 }
 
 public actor InMemoryCredentialStore: CredentialStoring {
-    private var credentials: [ProviderID: OAuthCredential] = [:]
+    private var credentials: [String: OAuthCredential] = [:]
 
     public init() {}
 
-    public func credential(for provider: ProviderID) -> OAuthCredential? {
-        credentials[provider]
+    public func credential(for accountID: String) -> OAuthCredential? {
+        credentials[accountID]
     }
 
-    public func save(_ credential: OAuthCredential, for provider: ProviderID) {
-        credentials[provider] = credential
+    public func save(_ credential: OAuthCredential, for accountID: String) {
+        credentials[accountID] = credential
     }
 
-    public func deleteCredential(for provider: ProviderID) {
-        credentials[provider] = nil
+    public func deleteCredential(for accountID: String) {
+        credentials[accountID] = nil
     }
 }

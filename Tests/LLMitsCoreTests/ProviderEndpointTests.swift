@@ -50,7 +50,7 @@ final class ProviderEndpointTests: XCTestCase {
 
     func testClaudeUsageProviderEnrichesSnapshotWithProfilePlan() async throws {
         let credentials = InMemoryCredentialStore()
-        await credentials.save(OAuthCredential(accessToken: "access"), for: .claude)
+        await credentials.save(OAuthCredential(accessToken: "access"), for: "claude")
         let transport = RecordingTransport(responses: [
             HTTPResponse(data: Data(#"{"five_hour":{"utilization":10}}"#.utf8), statusCode: 200),
             HTTPResponse(data: Data(#"{"organization":{"organization_type":"claude_max","rate_limit_tier":"default_claude_max_5x"}}"#.utf8), statusCode: 200),
@@ -60,8 +60,28 @@ final class ProviderEndpointTests: XCTestCase {
         let snapshot = try await provider.fetchUsage()
 
         XCTAssertEqual(snapshot.plan, "Max 5×")
+        XCTAssertEqual(snapshot.accountID, "claude")
         let requests = await transport.recordedRequests()
         XCTAssertEqual(requests.map(\.url), [ProviderEndpoints.Claude.usage, ProviderEndpoints.Claude.profile])
+    }
+
+    func testClaudeUsageProviderReadsItsOwnAccountAndLabelsSnapshot() async throws {
+        let credentials = InMemoryCredentialStore()
+        await credentials.save(OAuthCredential(accessToken: "first"), for: "claude")
+        await credentials.save(OAuthCredential(accessToken: "second"), for: "claude-2")
+        let transport = RecordingTransport(responses: [
+            HTTPResponse(data: Data(#"{"five_hour":{"utilization":10}}"#.utf8), statusCode: 200),
+            HTTPResponse(data: Data(#"{"account":{"email":"work@example.com"},"organization":{"organization_type":"claude_pro"}}"#.utf8), statusCode: 200),
+        ])
+        let provider = EndpointUsageProvider(id: .claude, accountID: "claude-2", credentials: credentials, transport: transport)
+
+        let snapshot = try await provider.fetchUsage()
+
+        XCTAssertEqual(snapshot.accountID, "claude-2")
+        XCTAssertEqual(snapshot.accountLabel, "work@example.com")
+        XCTAssertEqual(snapshot.plan, "Pro")
+        let requests = await transport.recordedRequests()
+        XCTAssertEqual(requests.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer second", "Bearer second"])
     }
 
     func testCodexUsageParserMapsPrimarySecondaryAndAdditionalLimits() throws {
@@ -178,7 +198,7 @@ final class ProviderEndpointTests: XCTestCase {
         let credentials = InMemoryCredentialStore()
         await credentials.save(
             OAuthCredential(accessToken: "old", refreshToken: "keep-refresh", expiresAt: now, scopes: ["scope"], accountID: "account-1"),
-            for: .codex
+            for: "codex"
         )
         let transport = RecordingTransport(responses: [
             HTTPResponse(data: Data(#"{"access_token":"new","expires_in":3600}"#.utf8), statusCode: 200),
@@ -187,7 +207,7 @@ final class ProviderEndpointTests: XCTestCase {
         let provider = RefreshingUsageProvider(id: .codex, credentials: credentials, transport: transport, now: { now })
 
         let snapshot = try await provider.fetchUsage()
-        let saved = await credentials.credential(for: .codex)
+        let saved = await credentials.credential(for: "codex")
 
         XCTAssertEqual(snapshot.windows.first?.utilization, 0.25)
         XCTAssertEqual(saved?.accessToken, "new")
@@ -197,6 +217,22 @@ final class ProviderEndpointTests: XCTestCase {
         XCTAssertEqual(requests.count, 2)
         XCTAssertEqual(requests[0].value(forHTTPHeaderField: "Content-Type"), "application/x-www-form-urlencoded")
         XCTAssertEqual(requests[1].value(forHTTPHeaderField: "ChatGPT-Account-Id"), "account-1")
+    }
+
+    func testCodexUsageProviderLabelsSnapshotWithIDTokenEmail() async throws {
+        let credentials = InMemoryCredentialStore()
+        let payload = Data(#"{"email":"team@example.com"}"#.utf8).base64EncodedString()
+            .replacingOccurrences(of: "=", with: "")
+        await credentials.save(OAuthCredential(accessToken: "access", idToken: "header.\(payload).signature"), for: "codex-team")
+        let transport = RecordingTransport(responses: [
+            HTTPResponse(data: Data(#"{"plan_type":"team","rate_limit":{"primary_window":{"used_percent":5}}}"#.utf8), statusCode: 200),
+        ])
+        let provider = EndpointUsageProvider(id: .codex, accountID: "codex-team", credentials: credentials, transport: transport)
+
+        let snapshot = try await provider.fetchUsage()
+
+        XCTAssertEqual(snapshot.accountID, "codex-team")
+        XCTAssertEqual(snapshot.accountLabel, "team@example.com")
     }
 }
 
